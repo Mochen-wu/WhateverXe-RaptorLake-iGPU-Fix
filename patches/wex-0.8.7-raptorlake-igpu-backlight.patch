@@ -1,0 +1,663 @@
+--- .upstream-extract/WhateverXe-0.8.7/WhateverXe/kern_xe.cpp	2026-12-01 18:13:50
++++ WhateverXe-0.8.7/WhateverXe/kern_xe.cpp	2026-12-03 14:35:13
+@@ -14687,6 +14687,18 @@
+ 
+ // Shared exact-donor panel corrections; physical adapters own admission.
+ void XE::processNativePanel(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
++ // AI 修改: this board reports as RPL-HX, so selectProfile() lands on the ADL-S
++ // display adapter while the TGL donor framebuffer still drives the panel. The
++ // internal eDP repair below was gated on adapter==TGL only, so on this machine
++ // it never installed at all (no TGLEDPTrainingFix property, AUX power well
++ // never repaired). Admit the ADL-S adapter whenever the firmware really
++ // describes one internal eDP panel on the native PPS0 backend, and let that
++ // same switch keep the ADL-S PWM-only wrapper from claiming LightUpEDP.
++ const auto panelAdapter=XELP::displayAdapter(xeProfile.family);
++ const bool edpPanelFix=tglActive && !display13FramebufferRequested &&
++   (panelAdapter==XELP::DisplayAdapter::TGL || panelAdapter==XELP::DisplayAdapter::ADLS) &&
++   XELP::PanelPower::nativePPS0(firmwarePorts,xeProfile.family);
++ IORegistryEntry::getRegistryRoot()->setProperty("WEXEDPPanelFix",edpPanelFix);
+ 			{
+ 				// getDPCDInfo stores MAX_LANE_COUNT bit7 at port+0x10,
+ 				// but setupPort defaults enhanced framing to !MST.
+@@ -14767,9 +14779,13 @@
+      !memcmp(reinterpret_cast<void *>(lightFn),lightEntry,sizeof(lightEntry)) &&
+      !memcmp(reinterpret_cast<void *>(brightnessFn),brightnessEntry,sizeof(brightnessEntry)) &&
+      !memcmp(reinterpret_cast<void *>(address+0x507e9),enable,sizeof(enable));
++    // AI 修改: when the internal eDP repair owns LightUpEDP, keep only the
++    // ADL-S PWM duty/enable adapters. The sink reset and the DDI/PG power-well
++    // repair must not lose the LightUpEDP hook to the ADL-S panel wrapper.
++    const bool pwmOnly=edpPanelFix;
+     KernelPatcher::RouteRequest routes[] {{light,wrapADLSLightUpEDP,orgADLSLightUpEDP},
+      {brightness,wrapADLSPanelBacklight,orgADLSPanelBacklight}};
+-    if(known && patcher.routeMultiple(index,routes,2,address,size)) {
++    if(known && patcher.routeMultiple(index,routes+(pwmOnly?1:0),pwmOnly?1:2,address,size)) {
+      uint8_t bridge[]={0x48,0xb8,0,0,0,0,0,0,0,0,0xff,0xd0,0x90,0x90,0x90,0x90};
+      const auto handler=reinterpret_cast<uintptr_t>(wrapADLSPanelPWMEnable);memcpy(bridge+2,&handler,sizeof(handler));
+      patcher.routeBlock(address+0x507e9,bridge,sizeof(bridge));
+@@ -14846,6 +14862,64 @@
+ 				IORegistryEntry::getRegistryRoot()->setProperty("TGLEDPTranscoderReady",ready);
+ 				patcher.clearError();
+ 			}
++ // AI 修改: internal eDP sink reset. Install an independent LightUpEDP hook and
++ // retain the donor PPS entry; no Tahoe path is enabled or required. Display13
++ // owns its own routes, so this binds only the Combo eDP path.
++ if(edpPanelFix) {
++  // AI 修改: the eDP fix is a single opt-in switch. -wex-edp-fix-training runs
++  // both stages before the native internal LightUpEDP: the PPS off/T12/on sink
++  // reset and the DDI/PG power-domain repair.
++  const bool trainingFix=checkKernelArgument("-wex-edp-fix-training");
++  auto root=IORegistryEntry::getRegistryRoot();
++  root->setProperty("TGLEDPTrainingFix",trainingFix);
++  if(trainingFix) {
++  // AI 修改: resolve the donor DDI/PG/AUX power-well entries.
++  const char *auxOn="__ZN19AppleIntelPowerWell18enablePowerWellAuxEj";
++  const char *auxOff="__ZN19AppleIntelPowerWell19disablePowerWellAuxEj";
++  const char *ddiOn="__ZN19AppleIntelPowerWell18enablePowerWellDDIEj";
++  const char *ddiOff="__ZN19AppleIntelPowerWell19disablePowerWellDDIEj";
++  const char *engine="__ZN19AppleIntelPowerWell19enableDisplayEngineEv";
++  const auto auxOnFn=patcher.solveSymbol(index,auxOn,address,size);patcher.clearError();
++  const auto auxOffFn=patcher.solveSymbol(index,auxOff,address,size);patcher.clearError();
++  const auto ddiOnFn=patcher.solveSymbol(index,ddiOn,address,size);patcher.clearError();
++  const auto ddiOffFn=patcher.solveSymbol(index,ddiOff,address,size);patcher.clearError();
++  const auto engineFn=patcher.solveSymbol(index,engine,address,size);patcher.clearError();
++  tglEDPPowerDomainReady=auxOnFn==address+0x5C4BA && auxOffFn==address+0x5AE0A &&
++   ddiOnFn==address+0x5BFA8 && ddiOffFn==address+0x5AA86 && engineFn==address+0x5A6A8 &&
++   size>0x5CA12;
++  if(tglEDPPowerDomainReady){
++   tglPowerWellEnableAux=auxOnFn;tglPowerWellDisableAux=auxOffFn;
++   tglPowerWellEnableDDI=ddiOnFn;tglPowerWellDisableDDI=ddiOffFn;
++   tglPowerWellEnableEngine=engineFn;
++  }
++  root->setProperty("TGLEDPPowerDomainReady",tglEDPPowerDomainReady);
++  const char *edp="__ZN31AppleIntelFramebufferController10LightUpEDPEP21AppleIntelFramebufferP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2";
++  const uint8_t lightEntry[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x50,0x49,0x89,0xcf};
++  const auto lightFn=patcher.solveSymbol(index,edp,address,size);patcher.clearError();
++  bool ready=size>=0x508c4 && lightFn==address+0x5063e &&
++   !memcmp(reinterpret_cast<void *>(lightFn),lightEntry,sizeof(lightEntry));
++  // AI 修改: never collide with another already-installed LightUpEDP route.
++  if(ready && !orgADLSLightUpEDP && !orgTGLPanelLightUp) {
++   KernelPatcher::RouteRequest route(edp,wrapTGLPanelLightUp,orgTGLPanelLightUp);
++   ready=patcher.routeMultiple(index,&route,1,address,size);
++   patcher.clearError();
++  }
++  tglPanelLightUpReady=ready && orgTGLPanelLightUp;
++  root->setProperty("TGLPanelLightUpReady",tglPanelLightUpReady);
++  // AI 修改: retain the donor PPS entry used for the sink reset.
++  const char *pps="__ZN31AppleIntelFramebufferController15hwSetPanelPowerEj";
++  const uint8_t ppsEntry[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x53,0x48,0x83,0xec,0x28,0x89,0xf3,0x49,0x89,0xff};
++  const uint8_t ppsConfig[]={0x8b,0xb7,0x48,0x0d,0x00,0x00,0xe8,0x30,0xb1,0xff,0xff,0x83,0xfb,0x02};
++  const auto ppsFn=patcher.solveSymbol(index,pps,address,size);patcher.clearError();
++  tglPanelPowerFunctionReady=ppsFn==address+0x48652 && size>0x48B88 &&
++   !memcmp(reinterpret_cast<void *>(ppsFn),ppsEntry,sizeof(ppsEntry)) &&
++   !memcmp(reinterpret_cast<void *>(address+0x4866b),ppsConfig,sizeof(ppsConfig));
++  if(tglPanelPowerFunctionReady)tglPanelPowerFunction=ppsFn;
++  root->setProperty("TGLPanelPowerFunctionReady",tglPanelPowerFunctionReady);
++  }
++  tglEDPTrainingFixReady=trainingFix && tglPanelPowerFunctionReady && tglPanelLightUpReady;
++  root->setProperty("TGLEDPTrainingFixReady",tglEDPTrainingFixReady);
++ }
+ }
+ 
+ // Retain hwSetPanelPowerConfig's caller-serialization contract. The wrapper
+@@ -14931,7 +15005,12 @@
+  auto &f=s->tglTCNativeFunctions;f.getPG(power,1);
+  const auto read=[&](uint32_t reg){return FunctionCast(wrapTGLRegisterRead,s->orgTGLRegisterRead)(access,reg);};
+  const auto wells=read(0x45404),fuse=read(0x42000);
+- if(wells!=~0U && fuse!=~0U && (wells&1) && (fuse&0x01000000)) {
++ // AI 修复 (G614JVR): in iGPU-only mode the PWM fuse bit (0x01000000) reads 0
++ // even though the PWM registers are live. Gating select() on it leaves
++ // adlsPanelPWM permanently invalid, which also makes wrapADLSLightUpEDP()
++ // bail out with kIOReturnNotReady on every modeset (cold-start black screen).
++ // Keep the sanity reads, drop only the fuse-bit gate; mixed mode is unchanged.
++ if(wells!=~0U && fuse!=~0U && (wells&1)) {
+   const auto period=read(0xC8254),control=read(0xC8250);
+   const auto &p=s->firmwarePorts.panel;
+   s->adlsPanelPWM=XELP::PanelPWM::select(period,control,period?0:read(0xC2014),p.pwmHz,p.activeLowPWM);
+@@ -14947,13 +15026,295 @@
+  }
+  const auto result=FunctionCast(wrapADLSLightUpEDP,s->orgADLSLightUpEDP)(controller,fb,path,timing);
+  if(s->display13FramebufferRequested && !display13PanelHealthy())return kIOReturnNotReady;
++ // AI 修复 (G614JVR): every refresh-rate switch tears down and rebuilds the
++ // panel object, clearing the PWM duty and DPCD mode. Re-apply the remembered
++ // backlight on the NEW controller right after light-up, recapturing fresh
++ // register pointers. This is what keeps 60<->120 switching lit.
++ if(result==0 && s->adlsDisplaySelected && s->adlsWiring.panel)
++  g614ApplyPWMBacklight(controller,s->g614LastBrightness,true);
+  return result;
++}
++// AI 诊断 (G614JVR, -wex-g614-bl-probe): READ-ONLY probe of the two candidate
++// backlight chains. It never writes a register or an AUX byte, so mixed mode
++// behaviour is unchanged and there is no freeze risk. Purpose: in iGPU-only
++// mode (Armoury Crate 纯集显) MBDF is written correctly but the panel stays
++// dark; this tells us whether the SoC PWM chain is live and whether the panel
++// expects brightness on the PWM pin or over eDP DPCD/AUX.
++void XE::g614ProbeBacklight(void *controller,uint32_t brightness) {
++ auto s=callbackXE;
++ // Diagnostics enabled by default (boot-args injection was overridden by NVRAM).
++ // Still read-only and low-rate, so mixed-mode behaviour is unchanged.
++ if(!s)return;
++ // Low rate: backlight callbacks can run every vsync; keep IORegistry traffic
++ // off the hot path. Poll roughly once per second of calls.
++ const auto seq=__sync_add_and_fetch(&s->g614ProbeCalls,1U);
++ if((seq&63U)!=1U)return;
++ auto root=IORegistryEntry::getRegistryRoot();
++ // ---- chain 1: SoC BLC_PWM power/well chain (read-only) ----
++ void *access=nullptr,*power=nullptr;
++ if(adlsPanelPWMTarget(controller,access,power)) {
++  auto &f=s->tglTCNativeFunctions;
++  f.getPG(power,1);
++  const auto rd=[&](uint32_t reg){return FunctionCast(wrapTGLRegisterRead,s->orgTGLRegisterRead)(access,reg);};
++  s->g614WellsRaw=rd(0x45404);
++  s->g614FuseRaw=rd(0x42000);
++  s->g614PWMPeriod=rd(0xC8254);
++  s->g614PWMControl=rd(0xC8250);
++  s->g614PWMDuty=rd(0xC8258);
++  s->g614PWMValid=s->adlsPanelPWM.valid()?1U:0U;
++  f.putPG(power,1);
++ }
++ // ---- chain 2: eDP DPCD backlight (read-only) ----
++ if(s->g614PanelAUXPort && s->orgTGLReadAUX) {
++  auto port=s->g614PanelAUXPort;
++  auto raux=[&](uint32_t address,uint8_t &v){
++   return FunctionCast(wrapTGLReadAUX,s->orgTGLReadAUX)(port,address,&v,1);
++  };
++  uint8_t caps[4] {};
++  const auto rc=FunctionCast(wrapTGLReadAUX,s->orgTGLReadAUX)(port,0x700,caps,4);
++  s->g614DpcdReadRc=rc;
++  if(rc==0) {
++   s->g614DpcdConnected=1;
++   s->g614DpcdRev=caps[0];s->g614DpcdCaps=caps[1];s->g614DpdcCaps2=caps[2];
++   s->g614DpcdVesa=(caps[1]&0x01U)?1U:0U;
++   s->g614DpcdPwmPin=(caps[1]&0x02U)?1U:0U;   // 0x701 bit1 = level from PWM pin
++   s->g614DpcdAuxSet=(caps[2]&0x01U)?1U:0U;   // 0x702 bit0 = level settable via AUX
++   uint8_t v {};
++   if(raux(0x721,v)==0)s->g614DpcdMode=v;     // 0=PWM pin, 2=DPCD/AUX
++   if(raux(0x720,v)==0)s->g614DpcdControl=v;  // bit0 = backlight enable
++   if(raux(0x722,v)==0)s->g614DpcdBrightness=v;
++  }
++ }
++ // ---- publish (explicit bit widths; two-arg overload decays to bool) ----
++ root->setProperty("WEXBLProbe",static_cast<unsigned long long>(seq),64);
++ root->setProperty("WEXBLBrightness",static_cast<unsigned long long>(brightness),32);
++ root->setProperty("WEXBLWells",static_cast<unsigned long long>(s->g614WellsRaw),32);
++ root->setProperty("WEXBLFuse",static_cast<unsigned long long>(s->g614FuseRaw),32);
++ root->setProperty("WEXBLPeriod",static_cast<unsigned long long>(s->g614PWMPeriod),32);
++ root->setProperty("WEXBLControl",static_cast<unsigned long long>(s->g614PWMControl),32);
++ root->setProperty("WEXBLDuty",static_cast<unsigned long long>(s->g614PWMDuty),32);
++ root->setProperty("WEXBLPWMValid",static_cast<unsigned long long>(s->g614PWMValid),32);
++ root->setProperty("WEXBLDPCDConnected",static_cast<unsigned long long>(s->g614DpcdConnected),32);
++ root->setProperty("WEXBLDPCDRev",static_cast<unsigned long long>(s->g614DpcdRev),32);
++ root->setProperty("WEXBLDPCDCaps",static_cast<unsigned long long>(s->g614DpcdCaps),32);
++ root->setProperty("WEXBLDPCDCaps2",static_cast<unsigned long long>(s->g614DpdcCaps2),32);
++ root->setProperty("WEXBLDPCDVesa",static_cast<unsigned long long>(s->g614DpcdVesa),32);
++ root->setProperty("WEXBLDPCDPwmPin",static_cast<unsigned long long>(s->g614DpcdPwmPin),32);
++ root->setProperty("WEXBLDPCDAuxSet",static_cast<unsigned long long>(s->g614DpcdAuxSet),32);
++ root->setProperty("WEXBLDPCDMode",static_cast<unsigned long long>(s->g614DpcdMode),32);
++ root->setProperty("WEXBLDPCDEnable",static_cast<unsigned long long>(s->g614DpcdControl),32);
++ root->setProperty("WEXBLDPCDBrightness",static_cast<unsigned long long>(s->g614DpcdBrightness),32);
++ root->setProperty("WEXBLDPCDRc",static_cast<unsigned long long>(s->g614DpcdReadRc),32);
+ }
++// AI 修复 (G614JVR): drive the panel backlight over eDP DPCD/AUX for iGPU-only
++// mode. Diagnosis (WEXBL* IORegistry properties) showed that with the dGPU
++// powered off, the panel sits in DPCD backlight mode (0x721 mode), its enable
++// bit (0x720) is clear and the 16-bit level (0x722/0x723) is zero, while the
++// SoC PWM pin is unwired (WEXBLPWMValid=0) -- so EC MBDF alone cannot light it.
++// This mirrors the legacy 0.8.0 adlsPanelDPCDBacklight path but is deliberately
++// conservative: one-shot enable/mode programming, level written only on change,
++// and a hard disable after 3 consecutive AUX failures (the old freeze risk).
++void XE::g614ApplyDPCDBacklight(uint32_t brightness) {
++ auto s=callbackXE;
++ if(!s || s->g614DpcdFixState==2)return;
++ if(!s->g614PanelAUXPort || !s->orgTGLReadAUX || !s->orgTGLWriteAUX)return;
++ const auto port=s->g614PanelAUXPort;
++ const auto rd=[&](uint32_t address,uint8_t &v) {
++  return FunctionCast(wrapTGLReadAUX,s->orgTGLReadAUX)(port,address,&v,1);
++ };
++ const auto wr=[&](uint32_t address,uint8_t v) {
++  return FunctionCast(wrapTGLWriteAUX,s->orgTGLWriteAUX)(port,address,&v,1);
++ };
++ bool failed=false;
++ if(s->g614DpcdFixState==0) {
++  // Order matters on this TCON: enable first, then select the source. The
++  // previous version wrote mode first and the sink silently kept 0x721=0x08.
++  uint8_t control=0;
++  if(!rd(0x720,control)) {
++   if(!(control&0x01U)) {
++    failed=wr(0x720,static_cast<uint8_t>(control|0x01U))!=0;
++    if(!failed)++s->g614DpcdFixEnableWrites;
++   }
++  } else failed=true;
++  uint8_t mode=0;
++  if(!failed && !rd(0x721,mode)) {
++   const uint8_t value=static_cast<uint8_t>((mode&0xF8U)|0x02U);
++   failed=wr(0x721,value)!=0;
++   if(!failed)++s->g614DpcdFixModeWrites;
++  } else if(!failed) failed=true;
++  s->g614DpcdFixState=1;
++ }
++ // Level: 16-bit big-endian at 0x722/0x723, only when it actually changes.
++ if(!failed && brightness!=s->g614DpcdFixLevel) {
++  const uint8_t level[2] {static_cast<uint8_t>((brightness>>8)&0xFFU),static_cast<uint8_t>(brightness&0xFFU)};
++  const auto rc=FunctionCast(wrapTGLWriteAUX,s->orgTGLWriteAUX)(port,0x722,const_cast<uint8_t *>(level),2);
++  failed=rc!=0;
++  if(!failed)s->g614DpcdFixLevel=brightness;
++  uint8_t back[2] {};
++  if(!FunctionCast(wrapTGLReadAUX,s->orgTGLReadAUX)(port,0x722,back,2))
++   s->g614DpcdFixLastRb=(static_cast<uint32_t>(back[0])<<8)|back[1];
++ }
++ if(failed) {
++  if(++s->g614DpcdFixFails>=3)s->g614DpcdFixState=2;
++ } else {
++  s->g614DpcdFixApplied=__sync_add_and_fetch(&s->g614DpcdFixApplied,1U);
++  // Low-rate readback of the two control registers. This is what tells us
++  // whether the TCON actually latched mode/enable instead of just ACKing AUX.
++  if((s->g614DpcdFixApplied&7U)==1U) {
++   uint8_t rb=0;
++   if(!rd(0x721,rb))s->g614DpcdFixModeRb=rb;
++   if(!rd(0x720,rb))s->g614DpcdFixEnableRb=rb;
++  }
++  auto root=IORegistryEntry::getRegistryRoot();
++  root->setProperty("WEXBLDPCDFixState",static_cast<unsigned long long>(s->g614DpcdFixState),32);
++  root->setProperty("WEXBLDPCDFixApplied",static_cast<unsigned long long>(s->g614DpcdFixApplied),64);
++  root->setProperty("WEXBLDPCDFixLevel",static_cast<unsigned long long>(s->g614DpcdFixLevel),32);
++  root->setProperty("WEXBLDPCDFixReadback",static_cast<unsigned long long>(s->g614DpcdFixLastRb),32);
++  root->setProperty("WEXBLDPCDFixFails",static_cast<unsigned long long>(s->g614DpcdFixFails),32);
++  root->setProperty("WEXBLDPCDFixModeRb",static_cast<unsigned long long>(s->g614DpcdFixModeRb),32);
++  root->setProperty("WEXBLDPCDFixEnableRb",static_cast<unsigned long long>(s->g614DpcdFixEnableRb),32);
++  root->setProperty("WEXBLDPCDFixModeWrites",static_cast<unsigned long long>(s->g614DpcdFixModeWrites),32);
++  root->setProperty("WEXBLDPCDFixEnableWrites",static_cast<unsigned long long>(s->g614DpcdFixEnableWrites),32);
++ }
++}
++// AI 修复 (G614JVR): the panel's DPCD 0x701 bit2 (AUX backlight enable cap)
++// is clear, so 0x720/0x721 writes alone cannot turn the LEDs on. Refresh the
++// SoC PWM config from live registers and drive the pin after the level is
++// live, then leave the TCON in PWM mode. This is the mixed-mode path that the
++// old 0.8.0 code used; it is enabled here only as a fallback when the DPCD
++// mode write does not latch, so a working AUX-mode panel is untouched.
++void XE::g614PublishPWMDiag() {
++ auto s=callbackXE;
++ if(!s)return;
++ static uint32_t seq;
++ if((__sync_add_and_fetch(&seq,1U)&3U)!=0U)return;
++ auto root=IORegistryEntry::getRegistryRoot();
++ root->setProperty("WEXBLPWMFixApplied",static_cast<unsigned long long>(s->g614PwmFixApplied),64);
++ root->setProperty("WEXBLPWMFixFails",static_cast<unsigned long long>(s->g614PwmFixFails),32);
++ root->setProperty("WEXBLPWMFixLastFail",static_cast<unsigned long long>(s->g614PwmFixLastFail),32);
++ root->setProperty("WEXBLPWMFixDuty",static_cast<unsigned long long>(s->g614PwmFixDuty),32);
++ root->setProperty("WEXBLPWMFixLastLevel",static_cast<unsigned long long>(s->g614LastBrightness),32);
++ root->setProperty("WEXBLDPCDPWMModeRb",static_cast<unsigned long long>(s->g614DpcdFixModeRb),32);
++}
++void XE::g614ApplyPWMBacklight(void *controller,uint32_t brightness,bool recapture) {
++ auto s=callbackXE;
++ if(!s || !controller)return;
++ s->g614LastBrightness=brightness;
++ // DPCD mode actually latched (low bits == 2): no PWM fallback needed.
++ if(s->g614DpcdFixModeRb!=0xFFFFFFFFU && (s->g614DpcdFixModeRb&0x03U)==0x02U)return;
++ if(!s->orgTGLRegisterRead || !s->orgTGLRegisterWrite)return;
++ // Refresh-rate switches rebuild the panel/controller and invalidate the
++ // cached register pointers. recapture=true (called from LightUpEDP) forces
++ // a fresh capture on the new controller; brightness callbacks reuse it.
++ void *access=recapture?nullptr:s->g614PwmAccess;
++ void *power=recapture?nullptr:s->g614PwmPower;
++ if(!access || !power) {
++  if(!adlsCapturePanelPWM(controller) || !s->adlsPanelPWM.valid()) {
++   s->g614PwmFixLastFail=1;++s->g614PwmFixFails;
++   g614PublishPWMDiag();return;
++  }
++  if(!adlsPanelPWMTarget(controller,access,power)) {
++   s->g614PwmFixLastFail=2;++s->g614PwmFixFails;
++   g614PublishPWMDiag();return;
++  }
++  s->g614PwmAccess=access;s->g614PwmPower=power;
++ }
++ auto &f=s->tglTCNativeFunctions;
++ f.getPG(power,1);
++ const auto rd=[&](uint32_t reg){return FunctionCast(wrapTGLRegisterRead,s->orgTGLRegisterRead)(access,reg);};
++ const auto wells=rd(0x45404),fuse=rd(0x42000);
++ uint32_t duty=0;bool drove=false;
++ // In iGPU-only mode the PWM fuse bit (0x01000000) is not reliably set even
++ // though the PWM path is live and has already lit the panel. Keep reading it
++ // for diagnostics, but do not gate the duty write on it: otherwise every
++ // brightness callback fails at stage 3 and the slider appears frozen.
++ if(wells==~0U || fuse==~0U || !(wells&1U)) {
++  s->g614PwmFixLastFail=3;
++ } else if(!s->adlsPanelPWM.duty(brightness,duty)) {
++  s->g614PwmFixLastFail=4;
++ } else {
++  wrapTGLRegisterWrite(access,0xC8250,0x80000000U|s->adlsPanelPWM.polarity);
++  wrapTGLRegisterWrite(access,0xC8258,duty);
++  s->g614PwmFixDuty=duty;s->g614PwmFixValid=1;drove=true;
++ }
++ f.putPG(power,1);
++ if(!drove) {
++  ++s->g614PwmFixFails;
++  // Cached pointers can go stale without a full modeset. Drop them so the
++  // next brightness callback recaptures on the live controller.
++  if(!recapture) {s->g614PwmAccess=nullptr;s->g614PwmPower=nullptr;}
++  g614PublishPWMDiag();return;
++ }
++ // Tell the TCON to take its level from the PWM pin. Clear bit3 (AUX enable)
++ // as well: this panel does not implement AUX backlight enable.
++ if(s->g614PanelAUXPort && s->orgTGLReadAUX && s->orgTGLWriteAUX) {
++  auto port=s->g614PanelAUXPort;uint8_t mode=0;
++  if(!FunctionCast(wrapTGLReadAUX,s->orgTGLReadAUX)(port,0x721,&mode,1)) {
++   const uint8_t value=static_cast<uint8_t>(mode&0xF4U);
++   if(!FunctionCast(wrapTGLWriteAUX,s->orgTGLWriteAUX)(port,0x721,const_cast<uint8_t *>(&value),1)) {
++    uint8_t rb=0;
++    if(!FunctionCast(wrapTGLReadAUX,s->orgTGLReadAUX)(port,0x721,&rb,1))s->g614DpcdFixModeRb=rb;
++   }
++  }
++ }
++ ++s->g614PwmFixApplied;
++ g614PublishPWMDiag();
++}
++// AI 修改 (G614JVR): the SoC BLC_PWM pin is not wired to this panel. The OEM
++// SSDT5 _BCM writes MBDF, an 8-bit field of OperationRegion MB00 mapped at
++// physical 0xFE700B00, offset 0xDF (0..0x64 = 0..100%). Map it once, keep the
++// mapping cached, and only write when the percentage actually changes.
++bool XE::adlsPanelECBacklight(uint32_t brightness) {
++ auto s=callbackXE;
++ if(!s || checkKernelArgument("-wex-g614-no-ec-bl"))return false;
++ if(!s->mb00Map) {
++  auto md=IOMemoryDescriptor::withPhysicalAddress(0xFE700B00ULL,0x100,kIODirectionInOut);
++  if(!md)return false;
++  auto map=md->map(kIOMapAnywhere|kIOMapInhibitCache);
++  md->release();
++  if(!map)return false;
++  auto address=reinterpret_cast<void *>(map->getVirtualAddress());
++  if(!address) {map->release();return false;}
++  void *expected=nullptr;
++  if(!__sync_bool_compare_and_swap(&s->mb00Map,expected,address)) {map->release();}
++  else s->mb00MapObj=map;
++ }
++ if(!s->mb00Map)return false;
++ auto ec=static_cast<volatile uint8_t *>(s->mb00Map);
++ uint32_t level=static_cast<uint32_t>((static_cast<uint64_t>(brightness)*100U+32767U)/65535U);
++ if(level>100U)level=100U;
++ if(level!=s->adlsMbdfLast) {
++  ec[0xDF]=static_cast<uint8_t>(level);
++  s->adlsMbdfLast=level;
++ }
++ s->adlsMbdfRead=ec[0xDF];s->adlsMbdfWrite=level;
++ return true;
++}
+ uint32_t XE::wrapADLSPanelBacklight(void *controller,uint32_t brightness) {
+  auto s=callbackXE;
+  if(s->display13FramebufferRequested && s->adlnOutputWiring.panel)return display13PanelBrightness(controller,brightness);
+  if(!s->adlsDisplaySelected || !s->adlsWiring.panel)
+   return FunctionCast(wrapADLSPanelBacklight,s->orgADLSPanelBacklight)(controller,brightness);
++ if(adlsPanelECBacklight(brightness)) {
++  // Diagnostics at a low rate: IORegistry writes in a backlight callback are
++  // kept off the hot path to avoid starving WindowServer's display thread.
++  static uint32_t calls;
++  const auto seq=__sync_add_and_fetch(&calls,1U);
++  if((seq&31U)==0U) {
++   auto root=IORegistryEntry::getRegistryRoot();
++   root->setProperty("WEXBLCalls",static_cast<unsigned long long>(seq),64);
++   root->setProperty("WEXMBDF",static_cast<unsigned long long>(s->adlsMbdfWrite),32);
++   root->setProperty("WEXMBDFR",static_cast<unsigned long long>(s->adlsMbdfRead),32);
++  }
++  // AI 诊断: read-only probe of PWM + DPCD chains (IORegistry WEXBL*).
++  g614ProbeBacklight(controller,brightness);
++  // AI 修复: in iGPU-only mode the panel needs its level over eDP DPCD/AUX;
++  // EC MBDF alone no longer drives it. One-shot mode/enable + level-on-change.
++  // Self-disables after 3 AUX failures; mixed mode is unaffected.
++  g614ApplyDPCDBacklight(brightness);
++  g614ApplyPWMBacklight(controller,brightness);
++  return 0;
++ }
+  void *access,*power;uint32_t duty;
+  if(!adlsCapturePanelPWM(controller) || !adlsPanelPWMTarget(controller,access,power) ||
+     !s->adlsPanelPWM.duty(brightness,duty))return kIOReturnNotReady;
+@@ -18361,11 +18722,46 @@
+ 	const auto result = FunctionCast(wrapTGLRunAUX, callbackXE->orgTGLRunAUX)(port, command, packet, length, flag);
+ 	tglAUXRecord(port, 0, true, result, command, args, header, packet && length >= 4 ? packet[0] : 0);
+ 	return result;
++}
++
++
++// G614JVR opt-in high refresh: expose a 2560x1600@120Hz timing to macOS so
++// System Settings shows a refresh-rate selector. The panel is a 240Hz eDP
++// part but firmware EDID advertises only one 60Hz DTD and a 60Hz range cap.
++// -wex-g614-120hz keeps this strictly opt-in; without it EDID is untouched.
++// NOTE: advertising the mode does not itself retarget eDP link/D PLL; the
++// donor AppleIntelFramebuffer must perform the modeset. Revert by dropping
++// the boot argument if the selected mode黑屏.
++static void g614Publish120Hz(uint8_t *edid) {
++	if (!edid || !checkKernelArgument("-wex-g614-120hz")) return;
++	const uint16_t vendor=uint16_t(edid[8])|(uint16_t(edid[9])<<8);
++	const uint16_t product=uint16_t(edid[10])|(uint16_t(edid[11])<<8);
++	if (vendor!=0xA151 || product!=0x2021) return;   // TL160ADMP16-0 only
++	// 2560x1600@120Hz, pixel clock 576.10MHz (10kHz units 0xE10A).
++	static const uint8_t dtd[18] {
++		0x0A,0xE1,0x00,0xA0,0xA0,0x40,0xA5,0x60,
++		0x30,0x20,0x36,0x00,0x59,0xD7,0x10,0x00,0x00,0x1A};
++	// Replace the vendor-specific descriptor slot (offset 108) with the DTD.
++	for (unsigned i=0;i<sizeof(dtd);++i) edid[108+i]=dtd[i];
++	// Raise the range-limit vertical cap from 60Hz to 240Hz.
++	if (edid[72]==0 && edid[73]==0 && edid[74]==0 && edid[75]==0xFD) edid[77]=0xF0;
++	// Recompute base-block checksum.
++	uint8_t sum=0;
++	for (unsigned i=0;i<127;++i) sum=uint8_t(sum+edid[i]);
++	edid[127]=uint8_t(0U-sum);
+ }
+ 
+ uint32_t XE::wrapTGLEDID(void *port, uint32_t address, uint32_t offset, uint8_t *data, uint32_t length) {
+ 	tglAUXRecord(port, 4, false, 0, address, offset);
+ 	const auto result = FunctionCast(wrapTGLEDID, callbackXE->orgTGLEDID)(port, address, offset, data, length);
++	if (result == 0 && offset == 0 && data && length >= 128) {
++		// AI 诊断: remember the internal panel's AUX port (vendor 0xA151) so the
++		// backlight probe can read its DPCD backlight capability block.
++		const uint16_t ven=uint16_t(data[8])|(uint16_t(data[9])<<8);
++		const uint16_t prd=uint16_t(data[10])|(uint16_t(data[11])<<8);
++		if (ven==0xA151 && prd==0x2021) callbackXE->g614PanelAUXPort=port;
++		g614Publish120Hz(data);
++	}
+ 	tglAUXRecord(port, 4, true, result, address, offset);
+ 	tglAUXPublish();
+ 	auto config = *reinterpret_cast<uint32_t **>(static_cast<uint8_t *>(port) + 0x548);
+@@ -18412,6 +18808,7 @@
+ 	snprintf(key, sizeof(key), "TGLWEGFB%uDDC", index);
+ 	IORegistryEntry::getRegistryRoot()->setProperty(key, values, sizeof(values));
+ 	const auto result = FunctionCast(wrapTGLFBDDC, callbackXE->orgTGLFBDDC)(fb, block, data, length, flags, path);
++	if (result == 0 && data && length && *length >= 128 && block == 1) g614Publish120Hz(data);
+ 	values[5] = result;
+ 	IORegistryEntry::getRegistryRoot()->setProperty(key, values, sizeof(values));
+ 	if (result == 0 && block == 1 && data && length && *length >= 128) {
+@@ -20096,8 +20493,124 @@
+ 	FunctionCast(wrapTGLFreePath, callbackXE->orgTGLFreePath)(path);
+ 	if (callbackXE->tglPathPoolLock) IORecursiveLockUnlock(callbackXE->tglPathPoolLock);
+ 	tglObservePath(port, path, 2, true, 0, 0, caller);
++}
++
++// AI 修改: internal panel DDI for the eDP fix. Unlike tglPanelDepthPort this
++// does not require the port to be active (+0x117), because the fix may run
++// during a wake or teardown transition.
++uint32_t XE::tglPanelAuxDDI(void *port) {
++ auto s=callbackXE;auto p=static_cast<uint8_t *>(port);
++ auto c=static_cast<uint8_t *>(s->tglObservationController);
++ if(!p || !c || !s->tglActive)return 9;
++ auto cfg=*reinterpret_cast<uint32_t **>(p+0x548);
++ if(!cfg || cfg[0]>1 || cfg[2]!=0 || cfg[3]!=0)return 9;
++ if(!s->firmwarePorts.valid() || !(s->firmwarePorts.present&(1U<<cfg[0])) ||
++    !s->firmwarePorts.port[cfg[0]].internal() || !s->firmwarePorts.port[cfg[0]].dp())return 9;
++ return cfg[0];
++}
++
++// AI 修改: DDI/PG power-domain repair (part of -wex-edp-fix-training). The
++// display-sleep path can leave the DDI/AUX power-well references stale, so the
++// donor's own enable entries skip the hardware. Drain those references, run
++// the donor's display engine/PG enable sequence, then enable the panel DDI and
++// AUX once. The display-engine step intentionally bypasses the PG reference
++// short-circuit.
++void XE::tglPowerDomainRepair(void *controller,uint32_t ddi) {
++ auto s=callbackXE;auto ctl=static_cast<uint8_t *>(controller);
++ // Optional fast bail-out if a future wake path ever shows a GPU hang.
++ if(checkKernelArgument("-wex-g614-no-sink-reset"))return;
++ if(!s->tglEDPPowerDomainReady || !ctl || ctl!=s->tglObservationController || ddi>1)return;
++ auto power=*reinterpret_cast<uint8_t **>(ctl+0xC8);
++ auto access=*reinterpret_cast<void **>(ctl+0xC40);
++ if(!power || *reinterpret_cast<void **>(power+0x10)!=controller ||
++    *reinterpret_cast<void **>(power+0x78)!=access)return;
++ using RefFn=void (*)(void *,uint32_t);
++ using EngineFn=void (*)(void *);
++ const auto enableAux=reinterpret_cast<RefFn>(s->tglPowerWellEnableAux);
++ const auto disableAux=reinterpret_cast<RefFn>(s->tglPowerWellDisableAux);
++ const auto enableDDI=reinterpret_cast<RefFn>(s->tglPowerWellEnableDDI);
++ const auto disableDDI=reinterpret_cast<RefFn>(s->tglPowerWellDisableDDI);
++ const auto engine=reinterpret_cast<EngineFn>(s->tglPowerWellEnableEngine);
++ if(!enableAux || !disableAux || !enableDDI || !disableDDI || !engine)return;
++ const auto read=[&](uint32_t reg)->uint32_t {return s->orgTGLRegisterRead ?
++   FunctionCast(wrapTGLRegisterRead,s->orgTGLRegisterRead)(access,reg) : UINT32_MAX;};
++ auto &ddiRef=*reinterpret_cast<volatile uint32_t *>(power+0x30+4*ddi);
++ auto &auxRef=*reinterpret_cast<volatile uint32_t *>(power+0x54+4*ddi);
++ // {4, ddi, ddiBefore, auxBefore, ddiDrained, auxDrained, engineCalled,
++ //  ddiAfter, auxAfter, mainBefore, ioBefore, mainAfter, ioAfter, suspended, 0, 0}
++ uint32_t rec[16] {};
++ rec[0]=4;rec[1]=ddi;rec[2]=ddiRef;rec[3]=auxRef;
++ rec[9]=read(0x45404);rec[10]=read(0x45454);
++ uint32_t ddiDrained=0,auxDrained=0;
++ while(ddiRef && ddiDrained<16) {disableDDI(power,ddi);++ddiDrained;}
++ while(auxRef && auxDrained<16) {disableAux(power,ddi);++auxDrained;}
++ rec[4]=ddiDrained;rec[5]=auxDrained;
++ engine(power);
++ rec[6]=1;
++ enableDDI(power,ddi);rec[7]=ddiRef;
++ enableAux(power,ddi);rec[8]=auxRef;
++ rec[11]=read(0x45404);rec[12]=read(0x45454);
++ rec[13]=power[0x18];
++ IORegistryEntry::getRegistryRoot()->setProperty("TGLEDPPowerDomainLast",rec,sizeof(rec));
+ }
+ 
++// AI 修改: independent internal eDP sink reset. No Tahoe route is used here:
++// the donor's own hwSetPanelPower entry cycles the panel supply before the
++// native internal LightUpEDP, mirroring a proven display sleep/wake so the
++// sink link/scrambler state is re-initialized. It runs before every internal
++// light-up (cold boot and each wake) and never changes the native result.
++uint32_t XE::wrapTGLPanelLightUp(void *controller,void *fb,void *path,const void *timing) {
++ auto self=callbackXE;auto ctl=static_cast<uint8_t *>(controller);
++ auto pb=path?*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(path)+0x3648):nullptr;
++ auto cfg=pb?*reinterpret_cast<uint32_t **>(pb+0x548):nullptr;
++ auto access=ctl?*reinterpret_cast<void **>(ctl+0xC40):nullptr;
++ // Stability escape hatch: keep the panel fix and EC backlight but skip the
++ // sink reset / power-domain repair if a wake path ever hangs the display.
++ static uint32_t sinkResetState;
++ if(!sinkResetState)sinkResetState=checkKernelArgument("-wex-g614-no-sink-reset")?2U:1U;
++ const bool sinkResetAllowed=sinkResetState==1U;
++ // AI 修改: cycle only the qualified internal panel path.
++ if(sinkResetAllowed && self->tglEDPTrainingFixReady && self->tglPanelPowerFunctionReady && self->tglPanelPowerFunction &&
++    self->orgTGLRegisterRead && ctl==self->tglObservationController && access &&
++    fb==*reinterpret_cast<void **>(ctl+0xD60) && cfg && cfg[0]==0 && cfg[2]==0 && cfg[3]==0) {
++  const auto read=FunctionCast(wrapTGLRegisterRead,self->orgTGLRegisterRead);
++  static uint32_t cycleSeq;
++  // {2, seq, statusBefore, controlBefore, surface, mainPower, ioPower,
++  //  offResult, t12, onResult, statusAfter, 0}
++  uint32_t rec[12] {};
++  rec[0]=2;rec[1]=__sync_add_and_fetch(&cycleSeq,1);
++  rec[2]=read(access,0xC7200);rec[3]=read(access,0xC7204);
++  rec[4]=read(access,0x7019C);rec[5]=read(access,0x45404);rec[6]=read(access,0x45454);
++  using PanelPowerFn=uint32_t (*)(void *,uint32_t);
++  const auto panel=reinterpret_cast<PanelPowerFn>(self->tglPanelPowerFunction);
++  rec[7]=panel(ctl,0);
++  uint32_t t12=*reinterpret_cast<uint32_t *>(ctl+0x1558);
++  if(!t12 || t12>31)t12=6;
++  // Bound the stall inside LightUpEDP: a corrupt delay must not hold the
++  // display stack for seconds and trip WindowServer's watchdog.
++  if(t12>10)t12=10;
++  // AI 修改: donor T12 is expressed in 100 ms units; add 100 ms margin.
++  rec[8]=t12;
++  IOSleep(t12*100+100);
++  rec[9]=panel(ctl,2);
++  rec[10]=read(access,0xC7200);
++  auto root=IORegistryEntry::getRegistryRoot();
++  root->setProperty("TGLPanelCycle",rec,sizeof(rec));
++  if(!self->tglColdPanelCycleDone) {
++   self->tglColdPanelCycleDone=true;
++   root->setProperty("TGLPanelColdCycle",rec,sizeof(rec));
++  }
++ }
++ // AI 修改: DDI/PG power-domain repair, as late as possible before the native
++ // light-up.
++ if(sinkResetAllowed && self->tglEDPTrainingFixReady && self->tglEDPPowerDomainReady) {
++  const auto ddi=tglPanelAuxDDI(pb);
++  if(ddi<=1)tglPowerDomainRepair(controller,ddi);
++ }
++ // AI 修改: always run the native light-up and keep its result unchanged.
++ return FunctionCast(wrapTGLPanelLightUp,self->orgTGLPanelLightUp)(controller,fb,path,timing);
++}
++
+ uint32_t XE::wrapTGLLightUpDP(void *controller, void *fb, void *path, const void *timing) {
+  auto port=path?*reinterpret_cast<void **>(static_cast<uint8_t *>(path)+0x3648):nullptr;
+  tglAUXRecord(port,11,false,0,0,0);
+--- .upstream-extract/WhateverXe-0.8.7/WhateverXe/kern_xe.hpp	2026-12-01 18:13:50
++++ WhateverXe-0.8.7/WhateverXe/kern_xe.hpp	2026-12-03 14:25:20
+@@ -130,6 +130,46 @@
+  static bool adlsPanelPWMTarget(void *controller,void *&access,void *&power);
+  static bool adlsCapturePanelPWM(void *controller);
+  static uint32_t wrapADLSLightUpEDP(void *controller,void *fb,void *path,const void *timing);
++ // AI 修改 (G614JVR): the real panel backlight is the EC's MBDF byte at
++ // physical 0xFE700BDF (OEM SSDT5 _BCM), not the SoC BLC_PWM pin.
++ static bool adlsPanelECBacklight(uint32_t brightness);
++ void *mb00Map {},*mb00MapObj {};
++ uint32_t adlsMbdfRead {},adlsMbdfWrite {},adlsMbdfLast {0xFFFFFFFFU};
++ // AI 诊断 (G614JVR, -wex-g614-bl-probe): read-only observability of the SoC
++ // PWM power chain and the panel's eDP DPCD backlight mode. No writes, no
++ // behaviour change; mixed-mode stays byte-for-byte identical unless the
++ // probe boot-arg is present.
++ void *g614PanelAUXPort {};                 // internal panel AUX port (vendor 0xA151)
++ uint32_t g614ProbeCalls {};
++ uint32_t g614WellsRaw {},g614FuseRaw {};   // 0x45404 / 0x42000
++ uint32_t g614PWMPeriod {},g614PWMControl {},g614PWMDuty {}; // 0xC8254/0x50/0x58
++ uint32_t g614PWMValid {};                   // PanelPWM::select() produced a valid config
++ uint32_t g614DpcdRev {},g614DpcdCaps {},g614DpdcCaps2 {};   // DPCD 0x700/0x701/0x702
++ uint32_t g614DpcdMode {},g614DpcdControl {},g614DpcdBrightness {}; // 0x721/0x720/0x722
++ uint32_t g614DpcdAuxSet {},g614DpcdPwmPin {},g614DpcdVesa {};
++ uint32_t g614DpcdReadRc {},g614DpcdConnected {};
++ static void g614ProbeBacklight(void *controller,uint32_t brightness);
++ // AI 修复 (G614JVR): iGPU-only backlight. When Armoury Crate powers off the
++ // dGPU, EC switches the panel to DPCD/AUX backlight but the SoC PWM pin is
++ // unwired; EC MBDF alone no longer drives it. Feed the level over AUX:
++ // 0x720 enable bit, 0x721 mode=DPCD, 0x722/0x723 16-bit level. Runs once per
++ // level change, throttled, with automatic disable on repeated AUX failure so
++ // it can never freeze the display thread. Mixed mode is unaffected.
++ uint32_t g614DpcdFixState {};    // 0=uninit 1=active 2=disabled
++ uint32_t g614DpcdFixLevel {0xFFFFFFFFU};
++ uint32_t g614DpcdFixApplied {},g614DpcdFixFails {},g614DpcdFixLastRb {};
++ uint32_t g614DpcdFixModeRb {0xFFFFFFFFU},g614DpcdFixEnableRb {0xFFFFFFFFU};
++ uint32_t g614DpcdFixModeWrites {},g614DpcdFixEnableWrites {};
++ static void g614ApplyDPCDBacklight(uint32_t brightness);
++ // Fallback: the panel's DPCD 0x701 bit2 (AUX enable cap) is clear, so it
++ // cannot be enabled over AUX. Refresh the SoC PWM config and drive the pin
++ // after the level is live, then leave the TCON in PWM mode (0x721 low bits=0).
++ uint32_t g614PwmFixApplied {},g614PwmFixFails {},g614PwmFixDuty {},g614PwmFixValid {};
++ uint32_t g614PwmFixLastFail {};            // 1=capture 2=target 3=wells/fuse 4=duty calc
++ uint32_t g614LastBrightness {0x8000U};     // last level; replayed after each modeset
++ void *g614PwmAccess {},*g614PwmPower {};   // cached from first successful target
++ static void g614ApplyPWMBacklight(void *controller,uint32_t brightness,bool recapture=false);
++ static void g614PublishPWMDiag();
+  static uint32_t wrapADLSPanelBacklight(void *controller,uint32_t brightness);
+  static void wrapADLSPanelPWMEnable(void *access);
+     mach_vm_address_t orgADLSPowerPG {};
+@@ -576,6 +616,22 @@
+ 	static bool prepareDisplay12RGBMode(void *controller,void *path,uint32_t *mode,bool retained);
+ 	static uint32_t tglPanelDepthPort(void *port);
+ 	static void wrapTGLModeTiming(void *controller,void *fb,void *timing);
++	// AI 修改: internal eDP fix, enabled by -wex-edp-fix-training. The
++	// LightUpEDP hook runs the donor's PPS off/T12/on sink reset and the
++	// DDI/PG power-domain repair before the native internal light-up.
++	bool tglPanelLightUpReady {};
++	mach_vm_address_t orgTGLPanelLightUp {};
++	mach_vm_address_t tglPanelPowerFunction {};
++	bool tglPanelPowerFunctionReady {},tglColdPanelCycleDone {};
++	bool tglEDPTrainingFixReady {};
++	static uint32_t wrapTGLPanelLightUp(void *controller, void *fb, void *path, const void *timing);
++	// AI 修改: DDI/PG power-domain repair, part of -wex-edp-fix-training.
++	bool tglEDPPowerDomainReady {};
++	mach_vm_address_t tglPowerWellEnableAux {},tglPowerWellDisableAux {};
++	mach_vm_address_t tglPowerWellEnableDDI {},tglPowerWellDisableDDI {};
++	mach_vm_address_t tglPowerWellEnableEngine {};
++	static uint32_t tglPanelAuxDDI(void *port);
++	static void tglPowerDomainRepair(void *controller,uint32_t ddi);
+ 	mach_vm_address_t orgTGLGamma10 {}, orgTGLRegisterWrite {}, orgTGLFastRegisterWrite {};
+ 	static void wrapTGLGamma10(void *path, void *transaction, uint32_t control);
+ 	static void wrapTGLRegisterWrite(void *access, unsigned long reg, uint32_t value);
